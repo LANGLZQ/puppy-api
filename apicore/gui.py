@@ -6,7 +6,7 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 from .core import (VERSION, METHODS, ApiRequest, Environment, Store, apply_extracts,
                    assertions_to_lines, extracts_to_lines, format_report, kv_to_lines,
                    mask_secrets, parse_assertion_lines, parse_curl, parse_extract_lines,
-                   parse_kv_lines, run_assertions, run_collection, send, to_curl)
+                   parse_kv_lines, run_assertions, run_collection, send, to_code, to_curl)
 
 
 def run_gui(store=None, smoke=False):
@@ -54,7 +54,7 @@ def run_gui(store=None, smoke=False):
         ttk.Label(meta, text=label).pack(side="left", padx=(4, 2))
         ttk.Entry(meta, textvariable=var, width=w).pack(side="left")
     ttk.Label(meta, text="Body").pack(side="left", padx=(8, 2))
-    ttk.Combobox(meta, textvariable=body_type, values=["none", "json", "form", "raw", "multipart"],
+    ttk.Combobox(meta, textvariable=body_type, values=["none", "json", "form", "raw", "multipart", "graphql"],
                  width=10, state="readonly").pack(side="left")
 
     tabs = ttk.Notebook(right); tabs.pack(fill="both", expand=True, pady=4)
@@ -139,7 +139,7 @@ def run_gui(store=None, smoke=False):
                 lines += [f"⚠ {w}" for w in resp.warnings]
                 lines += [f"{k}: {v}" for k, v in resp.headers.items()]
                 lines += ["", resp.pretty_body(), ""]
-                lines += [f"{'✓' if r['ok'] else '✗'} {r['detail']}"
+                lines += [f"{'✓' if r['ok'] else '✗'} {mask_secrets(r['detail'], env)}"
                           for r in run_assertions(req.assertions, resp)]
                 extracted, extract_errors = apply_extracts(req, resp, env)
                 if extracted:
@@ -181,7 +181,8 @@ def run_gui(store=None, smoke=False):
         path = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
         if path:
             try:
-                status.set(f"已导入 {store.import_collection(path)} 个请求"); refresh_lists()
+                count, fmt = store.import_any(path)
+                status.set(f"已导入 {count} 个请求（{fmt} 格式）"); refresh_lists()
             except Exception as e:
                 messagebox.showerror("导入失败", str(e))
 
@@ -197,6 +198,12 @@ def run_gui(store=None, smoke=False):
     def do_curl_gen():
         try:
             show("cURL（敏感值已打码）：\n\n" + to_curl(current_request(), current_env()))
+        except Exception as e:
+            messagebox.showerror("生成失败", str(e))
+
+    def do_code_gen():
+        try:
+            show("Python 代码（敏感值已打码）：\n\n" + to_code(current_request(), current_env(), "python"))
         except Exception as e:
             messagebox.showerror("生成失败", str(e))
 
@@ -246,7 +253,8 @@ def run_gui(store=None, smoke=False):
                       ("导入OpenAPI", do_import_openapi), ("导出", do_export)]:
         ttk.Button(g, text=label, command=fn).pack(side="left", padx=2, pady=4)
     g = group(bar, "工具")
-    for label, fn in [("生成cURL", do_curl_gen), ("导入cURL", do_curl_import), ("深/浅色", toggle_theme)]:
+    for label, fn in [("生成cURL", do_curl_gen), ("生成代码", do_code_gen),
+                      ("导入cURL", do_curl_import), ("深/浅色", toggle_theme)]:
         ttk.Button(g, text=label, command=fn).pack(side="left", padx=2, pady=4)
     ttk.Label(root, textvariable=status).pack(anchor="w", padx=8, pady=4)
 

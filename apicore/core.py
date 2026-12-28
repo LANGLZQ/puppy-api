@@ -2,6 +2,10 @@
 
 全部自写，只借鉴同类工具的通用概念（集合/环境/断言），不复制任何第三方代码。
 """
+import base64
+import csv
+import datetime
+import io
 import ipaddress
 import json
 import mimetypes
@@ -12,19 +16,21 @@ import shlex
 import socket
 import time
 import urllib.error
+import uuid
+from xml.sax.saxutils import escape as _xml_escape, quoteattr as _xml_quote
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
-BODY_TYPES = ["none", "json", "form", "raw", "multipart"]
+BODY_TYPES = ["none", "json", "form", "raw", "multipart", "graphql"]
 MAX_UPLOAD = 20 * 1024 * 1024  # multipart 单文件上限
 MAX_BODY = 5 * 1024 * 1024          # 响应读取上限 5MB
 MAX_IMPORT = 2 * 1024 * 1024        # 导入集合文件上限 2MB
 HISTORY_CAP = 200
-VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}")
+VAR_RE = re.compile(r"\{\{\s*(\$?[A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}")
 SECRET_HINT = re.compile(r"(token|secret|password|passwd|api[_-]?key|authorization|cookie)", re.I)
 
 
@@ -127,6 +133,7 @@ class ApiResponse:
     size: int = 0
     url: str = ""
     warnings: list = field(default_factory=list)
+    set_cookies: list = field(default_factory=list)  # 原始 Set-Cookie（多条不合并丢失）
 
     @property
     def ok(self):
@@ -175,6 +182,15 @@ def substitute(text, env):
 
     def repl(m):
         key = m.group(1)
+        if key.startswith("$"):  # Postman 式动态变量，每次生成新值
+            now = datetime.datetime.now(datetime.timezone.utc)
+            dyn = {"$timestamp": str(int(now.timestamp())),
+                   "$isoTimestamp": now.isoformat().replace("+00:00", "Z"),
+                   "$uuid": str(uuid.uuid4()), "$guid": str(uuid.uuid4()),
+                   "$randomInt": str(_secrets.randbelow(1001))}
+            if key in dyn:
+                return dyn[key]
+            missing.append(key); return m.group(0)
         if key not in variables:
             missing.append(key)
             return m.group(0)
@@ -197,6 +213,7 @@ def mask_secrets(text, env=None, extra=()):
         out = out.replace(v, "••••••")
     out = re.sub(r"(?i)(authorization\s*[:=]\s*)(bearer\s+|basic\s+)?[^\s'\"]+",
                  r"\1\2••••••", out)
+    out = re.sub(r"(?i)(cookie\s*[:=]\s*)[^\s'\"]+(?:;[^'\"]*)?", r"\1••••••", out)
     return out
 
 
@@ -318,6 +335,21 @@ def build_final(req, env=None):
         headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
     elif req.body_type == "raw" and raw_body:
         body = raw_body.encode("utf-8")
+    elif req.body_type == "graphql":
+        if not raw_body.strip():
+            raise ApiError("GraphQL Body 为空（写查询语句；变量另起一行 ---variables--- 后跟 JSON）")
+        query_text, sep, var_text = raw_body.partition("---variables---")
+        payload = {"query": query_text.strip()}
+        if sep and var_text.strip():
+            try:
+                variables = json.loads(var_text)
+            except json.JSONDecodeError as e:
+                raise ApiError(f"GraphQL variables 不是合法 JSON: {e}")
+            if not isinstance(variables, dict):
+                raise ApiError("GraphQL variables 必须是 JSON 对象")
+            payload["variables"] = variables
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json; charset=utf-8")
     elif req.body_type == "multipart" and raw_body.strip():
         body, ctype = _build_multipart(raw_body)
         for k in [k for k in headers if k.lower() == "content-type"]:
@@ -368,9 +400,39 @@ def _build_multipart(raw_body):
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
-def send(req, env=None, allow_private=False):
-    """真发请求（urllib）。HTTP 错误状态也返回响应（方便断言 4xx/5xx），网络错误抛 ApiError。"""
+class CookieSession:
+    """集合运行内的 Cookie 会话：吸收 Set-Cookie，后续请求自动带上（不落盘/不进报告值）。
+    简化版：按名保存，Max-Age<=0 或空值删除；不做域名/路径作用域（只打自己有权测的服务）。"""
+    def __init__(self):
+        self.cookies = {}
+    def absorb(self, set_cookies):
+        for raw in set_cookies or []:
+            parts = [x.strip() for x in str(raw).split(";")]
+            if not parts or "=" not in parts[0]:
+                continue
+            name, value = parts[0].split("=", 1)
+            attrs = {x.split("=", 1)[0].lower(): (x.split("=", 1)[1] if "=" in x else "")
+                     for x in parts[1:] if x}
+            try:
+                expired = int(attrs.get("max-age", "1")) <= 0
+            except ValueError:
+                expired = False
+            if expired or value == "":
+                self.cookies.pop(name, None)
+            else:
+                self.cookies[name] = value
+        return sorted(self.cookies)
+    def header(self):
+        return "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+
+
+def send(req, env=None, allow_private=False, cookies=None):
+    """真发请求（urllib）。HTTP 错误状态也返回响应（方便断言 4xx/5xx），网络错误抛 ApiError。
+    cookies=CookieSession 时自动带/收 Cookie（显式 Cookie 头优先，不覆盖）。"""
     url, headers, body = build_final(req, env)
+    if cookies is not None and cookies.header() \
+            and not any(k.lower() == "cookie" for k in headers):
+        headers["Cookie"] = cookies.header()
     check_url_allowed(url, allow_private)
     guard = _GuardedRedirect(allow_private)
     opener = urllib.request.build_opener(guard)
@@ -380,9 +442,11 @@ def send(req, env=None, allow_private=False):
         with opener.open(request, timeout=float(req.timeout)) as resp:
             data = resp.read(MAX_BODY + 1)
             status, reason, resp_headers, final_url = resp.status, resp.reason, dict(resp.headers), resp.geturl()
+            set_cookies = resp.headers.get_all("Set-Cookie") or []
     except urllib.error.HTTPError as e:
         data = e.read(MAX_BODY + 1)
         status, reason, resp_headers, final_url = e.code, e.reason, dict(e.headers or {}), e.geturl()
+        set_cookies = (e.headers.get_all("Set-Cookie") or []) if e.headers else []
     except BlockedAddress:
         raise
     except Exception as e:  # URLError/timeout/SSL 等
@@ -393,8 +457,11 @@ def send(req, env=None, allow_private=False):
         warnings.append(f"响应超过 {MAX_BODY // 1024 // 1024}MB，已截断显示")
         data = data[:MAX_BODY]
     text = data.decode("utf-8", errors="replace")
+    if cookies is not None:
+        cookies.absorb(set_cookies)
     return ApiResponse(status=status, reason=reason or "", headers=resp_headers, body=text,
-                       elapsed_ms=elapsed, size=len(data), url=final_url, warnings=warnings)
+                       elapsed_ms=elapsed, size=len(data), url=final_url, warnings=warnings,
+                       set_cookies=list(set_cookies))
 
 
 # ---------------------------------------------------------------- 断言
@@ -432,6 +499,25 @@ def run_assertions(assertions, resp):
                     detail = f"{path} = {val!r} {'==' if ok else '!='} 期望 {a['expected']!r}"
                 else:
                     ok = True; detail = f"{path} 存在 = {val!r}"
+            elif t == "status_in":
+                exp = [int(x) for x in a["expected"]]; ok = resp.status in exp
+                detail = f"状态码 {resp.status} {'在' if ok else '不在'} {exp} 中"
+            elif t == "json_type":
+                path, want = a["path"], str(a["expected"]).lower()
+                try:
+                    val = _json_path(resp.json(), path)
+                except Exception:
+                    results.append({"type": t, "ok": False, "detail": f"JSON 字段 {path} 不存在或响应非 JSON"})
+                    continue
+                got = ("null" if val is None else "boolean" if isinstance(val, bool)
+                       else "integer" if isinstance(val, int) else "number" if isinstance(val, float)
+                       else "string" if isinstance(val, str) else "array" if isinstance(val, list)
+                       else "object")
+                ok = got == want or (want == "number" and got == "integer")
+                detail = f"{path} 类型 {got} {'==' if ok else '!='} 期望 {want}"
+            elif t == "not_contains":
+                needle = str(a["expected"]); ok = needle not in resp.body
+                detail = f"响应{'不包含' if ok else '不应包含但包含'} {needle!r}"
             elif t == "contains":
                 needle = str(a["expected"]); ok = needle in resp.body
                 detail = f"响应{'包含' if ok else '不包含'} {needle!r}"
@@ -464,8 +550,19 @@ def parse_assertion_lines(text):
         if not line or line.startswith("#"):
             continue
         low = line.lower()
-        if low.startswith("status="):
+        if low.startswith("status-in="):
+            out.append({"type": "status_in",
+                        "expected": [int(x) for x in line.split("=", 1)[1].split(",") if x.strip()]})
+        elif low.startswith("status="):
             out.append({"type": "status", "expected": int(line.split("=", 1)[1])})
+        elif low.startswith("json-type:"):
+            path, _, want = line[len("json-type:"):].partition("=")
+            if want.strip().lower() not in ("string", "number", "integer", "boolean",
+                                            "object", "array", "null"):
+                raise ApiError(f"json-type 类型不合法: {line}")
+            out.append({"type": "json_type", "path": path.strip(), "expected": want.strip().lower()})
+        elif low.startswith("not-contains="):
+            out.append({"type": "not_contains", "expected": line.split("=", 1)[1]})
         elif low.startswith("json:"):
             rest = line[5:]
             if "=" in rest:
@@ -499,6 +596,12 @@ def assertions_to_lines(assertions):
         t = a.get("type")
         if t == "status":
             lines.append(f"status={a.get('expected')}")
+        elif t == "status_in":
+            lines.append("status-in=" + ",".join(str(x) for x in a.get("expected", [])))
+        elif t == "json_type":
+            lines.append(f"json-type:{a.get('path')}={a.get('expected')}")
+        elif t == "not_contains":
+            lines.append(f"not-contains={a.get('expected')}")
         elif t == "json_field":
             lines.append(f"json:{a.get('path')}" + (f"={json.dumps(a['expected'], ensure_ascii=False)}"
                                                     if "expected" in a else ""))
@@ -557,7 +660,11 @@ def apply_extracts(req, resp, env):
 
 # ---------------------------------------------------------------- cURL
 def to_curl(req, env=None, mask=True):
-    url, headers, body = build_final(req, env)
+    if req.body_type == "multipart":  # 生成命令不需文件真存在
+        clone = ApiRequest.from_dict({**req.to_dict(), "body_type": "none", "body": ""})
+        url, headers, body = build_final(clone, env)
+    else:
+        url, headers, body = build_final(req, env)
     parts = [f"curl -X {req.method}", shlex.quote(url)]
     for k, v in headers.items():
         if req.body_type == "multipart" and k.lower() == "content-type":
@@ -654,6 +761,69 @@ def parse_curl(text):
                       body_type=body_type, body=data or "").validate()
 
 
+
+def to_code(req, env=None, lang="python", mask=True):
+    """代码生成（学 Paw/Apifox/Scalar 的通用能力，自写模板）：python(urllib)/fetch。
+    默认打码敏感值；multipart 生成 FormData/文件读取代码。"""
+    if lang not in ("python", "fetch"):
+        raise ApiError(f"不支持的代码语言: {lang}（支持 python/fetch）")
+    if req.body_type == "multipart":
+        clone = ApiRequest.from_dict({**req.to_dict(), "body_type": "none", "body": ""})
+        url, headers, body = build_final(clone, env)
+    else:
+        url, headers, body = build_final(req, env)
+    body_text = body.decode("utf-8", errors="replace") if body is not None else None
+    if lang == "fetch":
+        hdrs = {k: v for k, v in headers.items()
+                if not (req.body_type == "multipart" and k.lower() == "content-type")}
+        lines = [f"const resp = await fetch({json.dumps(url, ensure_ascii=False)}, {{",
+                 f"  method: {json.dumps(req.method)},",
+                 f"  headers: {json.dumps(hdrs, ensure_ascii=False, indent=2)},"]
+        if req.body_type == "multipart":
+            lines.insert(0, "const form = new FormData();")
+            for k, v in _multipart_fields(substitute(req.body or "", env)):
+                if v.startswith("@"):
+                    lines.insert(1, f"// 文件字段 {k}: 浏览器里换成 File 对象再 form.append({json.dumps(k)}, file)")
+                else:
+                    lines.insert(1, f"form.append({json.dumps(k)}, {json.dumps(v, ensure_ascii=False)});")
+            lines.append("  body: form,")
+        elif body_text is not None and req.method not in ("GET", "HEAD"):
+            lines.append(f"  body: {json.dumps(body_text, ensure_ascii=False)},")
+        lines += ["});", "console.log(resp.status, await resp.text());"]
+        code = "\n".join(lines)
+    else:
+        lines = ["import urllib.request", ""]
+        if req.body_type == "multipart":
+            fields = _multipart_fields(substitute(req.body or "", env))
+            lines += ["import mimetypes, os, uuid",
+                      f"fields = {fields!r}  # k=@路径 为文件上传",
+                      "boundary = '----puppy' + uuid.uuid4().hex",
+                      "chunks = []",
+                      "for k, v in fields:",
+                      "    if v.startswith('@'):",
+                      "        path = v[1:]; data = open(path, 'rb').read()",
+                      "        mime = mimetypes.guess_type(path)[0] or 'application/octet-stream'",
+                      "        head = ('--' + boundary + '\\r\\nContent-Disposition: form-data; '",
+                      "                'name=' + chr(34) + k + chr(34) + '; filename=' + chr(34) + os.path.basename(path) + chr(34) + '\\r\\n'",
+                      "                'Content-Type: ' + mime + '\\r\\n\\r\\n').encode()",
+                      "        chunks.append(head + data + b'\\r\\n')",
+                      "    else:",
+                      "        chunks.append(('--' + boundary + '\\r\\nContent-Disposition: form-data; '",
+                      "                      'name=' + chr(34) + k + chr(34) + '\\r\\n\\r\\n' + v + '\\r\\n').encode())",
+                      "chunks.append(('--' + boundary + '--\\r\\n').encode())",
+                      "body = b''.join(chunks)"]
+            hdrs = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+            lines += [f"headers = {hdrs!r}",
+                      "headers['Content-Type'] = f'multipart/form-data; boundary={boundary}'"]
+        else:
+            lines += [f"headers = {headers!r}",
+                      f"body = {body_text!r}.encode() if {body_text is not None!r} else None"]
+        lines += [f"req = urllib.request.Request({url!r}, data=body, headers=headers, method={req.method!r})",
+                  "with urllib.request.urlopen(req, timeout=30) as resp:",
+                  "    print(resp.status, resp.read().decode('utf-8', 'replace'))"]
+        code = "\n".join(lines)
+    return mask_secrets(code, env) if mask else code
+
 # ---------------------------------------------------------------- 存储：集合/环境/历史
 def default_home():
     return Path(os.environ.get("PUPPY_API_HOME") or (Path.home() / ".puppy-api"))
@@ -747,6 +917,46 @@ class Store:
         for r in reqs:
             self.save_request(r)
         return len(reqs)
+
+    def _read_import_json(self, path):
+        p = Path(path)
+        if p.stat().st_size > MAX_IMPORT:
+            raise ApiError("导入文件过大（>2MB）")
+        try:
+            return json.loads(p.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as e:
+            raise ApiError(f"导入文件不是合法 JSON: {e}")
+
+    def import_postman(self, path, group=None):
+        reqs = parse_postman(self._read_import_json(path), group=group)
+        for r in reqs:
+            self.save_request(r)
+        return len(reqs)
+
+    def import_har(self, path, group=None):
+        reqs = parse_har(self._read_import_json(path), group=group)
+        for r in reqs:
+            self.save_request(r)
+        return len(reqs)
+
+    def import_any(self, path, group=None):
+        """自动识别：puppy-api 集合 / Postman v2 / OpenAPI / HAR。返回 (数量, 格式名)。"""
+        payload = self._read_import_json(path)
+        if isinstance(payload, dict) and isinstance(payload.get("collections"), dict):
+            return self.import_payload(payload), "puppy-api"
+        if isinstance(payload, dict) and isinstance(payload.get("paths"), dict):
+            reqs = parse_openapi(payload, group=group)
+            for r in reqs: self.save_request(r)
+            return len(reqs), "OpenAPI"
+        if isinstance(payload, dict) and isinstance(payload.get("item"), list):
+            reqs = parse_postman(payload, group=group)
+            for r in reqs: self.save_request(r)
+            return len(reqs), "Postman"
+        if isinstance(payload, dict) and isinstance((payload.get("log") or {}).get("entries"), list):
+            reqs = parse_har(payload, group=group)
+            for r in reqs: self.save_request(r)
+            return len(reqs), "HAR"
+        raise ApiError("无法识别的导入格式（支持 puppy-api/Postman/OpenAPI/HAR 的 JSON）")
 
     # 环境
     def save_environment(self, env):
@@ -869,40 +1079,312 @@ def parse_openapi(payload, group=None):
     return reqs
 
 
-def run_collection(requests, env=None, allow_private=False, store=None):
-    """批量跑集合+断言，返回报告 dict。单个失败不中断。"""
+
+def _sanitize_import_name(name, fallback):
+    name = re.sub(r"[/\\]+", "-", str(name or "")).replace("..", "-").strip()[:120]
+    return name or fallback
+
+
+def _sanitize_import_headers(headers):
+    """导入的真实凭据不落盘：Authorization/Cookie/API-Key 改成 {{变量}} 占位（已是变量则保留）。"""
+    out = {}
+    for k, v in (headers or {}).items():
+        lk, v = str(k), str(v)
+        low = lk.lower()
+        if low in ("host", "content-length") or low.startswith(":"):
+            continue
+        if "{{" not in v:
+            if low == "authorization":
+                v = "Bearer {{token}}" if v.lower().startswith("bearer") else "{{authorization}}"
+            elif low == "cookie":
+                v = "{{cookie}}"
+            elif low in ("x-api-key", "api-key", "apikey", "x-auth-token"):
+                v = "{{api_key}}"
+        out[lk] = v
+    return out
+
+
+def _strip_url_credentials(url):
+    parts = urllib.parse.urlsplit(str(url))
+    if parts.username or parts.password:
+        host = parts.hostname or ""
+        if parts.port:
+            host += f":{parts.port}"
+        url = urllib.parse.urlunsplit(parts._replace(netloc=host))
+    return url
+
+
+def _postman_auth_headers(auth, headers, query):
+    if not isinstance(auth, dict):
+        return
+    kind = str(auth.get("type") or "").lower()
+    pairs = {}
+    for entry in auth.get(kind) or []:
+        if isinstance(entry, dict) and entry.get("key"):
+            pairs[str(entry["key"])] = str(entry.get("value") or "")
+    if kind == "bearer" and pairs.get("token"):
+        tok = pairs["token"]
+        headers.setdefault("Authorization", tok if tok.lower().startswith("bearer") else f"Bearer {tok}")
+    elif kind == "basic" and (pairs.get("username") or pairs.get("password")):
+        u, pw = pairs.get("username", ""), pairs.get("password", "")
+        if "{{" in u or "{{" in pw:
+            headers.setdefault("Authorization", "Basic {{basic_auth}}")
+        else:
+            headers.setdefault("Authorization",
+                               "Basic " + base64.b64encode(f"{u}:{pw}".encode()).decode())
+    elif kind == "apikey" and pairs.get("key"):
+        if pairs.get("in") == "query":
+            query.setdefault(pairs["key"], pairs.get("value", "{{api_key}}"))
+        else:
+            headers.setdefault(pairs["key"], pairs.get("value", "{{api_key}}"))
+
+
+def parse_postman(payload, group=None):
+    """导入 Postman Collection v2.0/v2.1 JSON（只读公开格式、自写解析；JS 脚本不执行/不导入）。
+    文件夹→分组（嵌套用 - 连接），auth 继承，disabled 跳过，真实凭据改 {{变量}}。"""
+    if not isinstance(payload, dict) or not isinstance(payload.get("item"), list):
+        raise ApiError("不是 Postman Collection（缺 item 数组）")
+    reqs = []
+
+    def walk(items, folder, inherited_auth):
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("item"), list):
+                name = _sanitize_import_name(item.get("name"), "文件夹")
+                walk(item["item"], folder + [name], item.get("auth") or inherited_auth)
+                continue
+            raw_req = item.get("request")
+            if raw_req is None:
+                continue
+            if isinstance(raw_req, str):
+                raw_req = {"method": "GET", "url": raw_req}
+            headers, query = {}, {}
+            for h in raw_req.get("header") or []:
+                if isinstance(h, dict) and h.get("key") and not h.get("disabled"):
+                    headers[str(h["key"])] = str(h.get("value") or "")
+            url_obj = raw_req.get("url")
+            if isinstance(url_obj, dict):
+                url = str(url_obj.get("raw") or "")
+                for q in url_obj.get("query") or []:
+                    if isinstance(q, dict) and q.get("key") and not q.get("disabled"):
+                        query[str(q["key"])] = str(q.get("value") or "")
+                if query and "?" in url:
+                    url = url.split("?", 1)[0]  # query 列表为准，避免重复
+                if not url:
+                    host = ".".join(str(x) for x in url_obj.get("host") or [])
+                    path = "/".join(str(x) for x in url_obj.get("path") or [])
+                    url = f"{url_obj.get('protocol') or 'https'}://{host}/{path}"
+            else:
+                url = str(url_obj or "")
+            url = re.sub(r"/:([A-Za-z_][A-Za-z0-9_]*)", r"/{{\1}}", url)
+            url = _strip_url_credentials(url)
+            _postman_auth_headers(raw_req.get("auth") or inherited_auth, headers, query)
+            body_type, body = "none", ""
+            b = raw_req.get("body") or {}
+            mode = b.get("mode") if isinstance(b, dict) else None
+            if mode == "raw" and b.get("raw"):
+                body = str(b["raw"])
+                lang = (((b.get("options") or {}).get("raw") or {}).get("language") or "")
+                if lang == "json":
+                    body_type = "json"
+                else:
+                    try:
+                        json.loads(body); body_type = "json"
+                    except Exception:
+                        body_type = "raw"
+            elif mode == "urlencoded":
+                body_type = "form"
+                body = "\n".join(f"{x['key']}={x.get('value','')}" for x in b.get("urlencoded") or []
+                                 if isinstance(x, dict) and x.get("key") and not x.get("disabled"))
+            elif mode == "formdata":
+                body_type = "multipart"
+                lines = []
+                for x in b.get("formdata") or []:
+                    if not isinstance(x, dict) or not x.get("key") or x.get("disabled"):
+                        continue
+                    if x.get("type") == "file":
+                        src = x.get("src") or "文件路径"
+                        lines.append(f"{x['key']}=@{src if isinstance(src, str) else '文件路径'}")
+                    else:
+                        lines.append(f"{x['key']}={x.get('value','')}")
+                body = "\n".join(lines)
+            elif mode == "graphql":
+                gql = b.get("graphql") or {}
+                body_type = "graphql"
+                body = str(gql.get("query") or "")
+                variables = gql.get("variables")
+                if variables:
+                    body += "\n---variables---\n" + (variables if isinstance(variables, str)
+                                                     else json.dumps(variables, ensure_ascii=False))
+            grp = group or (" - ".join(folder) if folder else
+                            _sanitize_import_name((payload.get("info") or {}).get("name"), "Postman 导入"))
+            reqs.append(ApiRequest(
+                name=_sanitize_import_name(item.get("name"), "Postman 请求"),
+                method=str(raw_req.get("method") or "GET").upper(), url=url,
+                headers=_sanitize_import_headers(headers), query=query,
+                body_type=body_type, body=body, group=_sanitize_import_name(grp, "Postman 导入")
+            ).validate())
+            if len(reqs) > 500:
+                raise ApiError("Postman 请求数过多（>500）")
+
+    walk(payload["item"], [], payload.get("auth"))
+    if not reqs:
+        raise ApiError("Postman Collection 里没有可导入的请求")
+    return reqs
+
+
+def parse_har(payload, group=None):
+    """导入 HAR（浏览器 DevTools 导出）：请求→集合，响应状态码→断言，凭据改 {{变量}}。"""
+    entries = ((payload or {}).get("log") or {}).get("entries") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise ApiError("不是 HAR 文件（缺 log.entries）")
+    reqs = []
+    for entry in entries[:500]:
+        r = (entry or {}).get("request") or {}
+        url = _strip_url_credentials(str(r.get("url") or ""))
+        if not url.startswith(("http://", "https://")):
+            continue
+        headers = {str(h["name"]): str(h.get("value") or "") for h in r.get("headers") or []
+                   if isinstance(h, dict) and h.get("name")}
+        query = {str(q["name"]): str(q.get("value") or "") for q in r.get("queryString") or []
+                 if isinstance(q, dict) and q.get("name")}
+        if query and "?" in url:
+            url = url.split("?", 1)[0]
+        post = r.get("postData") or {}
+        mime, text = str(post.get("mimeType") or ""), str(post.get("text") or "")
+        body_type, body = "none", ""
+        if post.get("params"):
+            if "multipart" in mime:
+                body_type = "multipart"
+                body = "\n".join(
+                    f"{x['name']}=" + (f"@{x['fileName']}" if x.get("fileName") else str(x.get("value") or ""))
+                    for x in post["params"] if isinstance(x, dict) and x.get("name"))
+            else:
+                body_type = "form"
+                body = "\n".join(f"{x['name']}={x.get('value','')}" for x in post["params"]
+                                 if isinstance(x, dict) and x.get("name"))
+        elif text:
+            body = text
+            body_type = "json" if "json" in mime else "form" if "form-urlencoded" in mime else "raw"
+        status = ((entry.get("response") or {}).get("status") or 0)
+        path = urllib.parse.urlsplit(url).path or "/"
+        reqs.append(ApiRequest(
+            name=_sanitize_import_name(f"{str(r.get('method') or 'GET').upper()} {path}", "HAR 请求"),
+            method=str(r.get("method") or "GET").upper(), url=url,
+            headers=_sanitize_import_headers(headers), query=query,
+            body_type=body_type, body=body, group=group or "HAR 导入",
+            assertions=[{"type": "status", "expected": int(status)}] if status else []).validate())
+    if not reqs:
+        raise ApiError("HAR 里没有可导入的 http/https 请求")
+    return reqs
+
+
+def load_data_rows(path):
+    """数据驱动文件（Newman -d 思路）：CSV（首行表头）或 JSON 数组（每项对象）。上限 1000 行/2MB。"""
+    p = Path(path)
+    if p.stat().st_size > MAX_IMPORT:
+        raise ApiError("数据文件过大（>2MB）")
+    text = p.read_text(encoding="utf-8-sig")
+    if p.suffix.lower() == ".csv" or not text.lstrip().startswith(("[", "{")):
+        rows = [{str(k): ("" if v is None else str(v)) for k, v in row.items() if k}
+                for row in csv.DictReader(io.StringIO(text))]
+    else:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+            raise ApiError("JSON 数据文件须是对象数组，如 [{\"id\":1},{\"id\":2}]")
+        rows = [{str(k): v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                 for k, v in row.items()} for row in data]
+    if not rows:
+        raise ApiError("数据文件没有数据行")
+    if len(rows) > 1000:
+        raise ApiError("数据行过多（>1000）")
+    return rows
+
+
+def run_collection(requests, env=None, allow_private=False, store=None,
+                   data_rows=None, bail=False, use_cookies=True):
+    """批量跑集合+断言，返回报告 dict。单个失败不中断（bail=True 时首败即停）。
+    data_rows：每行变量跑一轮（数据驱动）；Cookie 会话在每轮内共享、轮间重置。"""
     items, passed, failed = [], 0, 0
-    if env is None and any(getattr(r, "extracts", None) for r in requests):
-        env = Environment()
-    for req in requests:
-        try:
-            resp = send(req, env, allow_private)
-            results = run_assertions(req.assertions, resp)
-            extracted, extract_errors = apply_extracts(req, resp, env)
-            ok = (all(r["ok"] for r in results) if results else resp.ok) and not extract_errors
-            item = {"name": req.name, "group": req.group, "method": req.method,
-                    "url": mask_secrets(resp.url, env), "status": resp.status,
-                    "elapsed_ms": round(resp.elapsed_ms, 1), "size": resp.size,
-                    "ok": ok, "assertions": results, "warnings": resp.warnings,
-                    "extracted": extracted, "extract_errors": extract_errors}
-            if store:
-                store.add_history(req, resp, env)
-        except Exception as e:
-            ok = False
-            item = {"name": req.name, "group": req.group, "method": req.method,
-                    "url": mask_secrets(req.url, env), "status": 0, "elapsed_ms": 0,
-                    "size": 0, "ok": False, "assertions": [], "error": mask_secrets(str(e), env)}
-        items.append(item)
-        passed += 1 if ok else 0
-        failed += 0 if ok else 1
-    return {"total": len(items), "passed": passed, "failed": failed, "items": items}
+    rows = data_rows if data_rows else [None]
+    stop = False
+    for iteration, row in enumerate(rows, 1):
+        if stop:
+            break
+        if row is None:
+            run_env = env
+            if run_env is None and any(getattr(r, "extracts", None) for r in requests):
+                run_env = Environment()
+        else:
+            base = env or Environment()
+            run_env = Environment(base.name, dict(base.variables), list(base.secret_keys))
+            for k, v in row.items():
+                run_env.variables[str(k)] = str(v)
+                if run_env.is_secret(str(k)) and str(k) not in run_env.secret_keys:
+                    run_env.secret_keys.append(str(k))
+        cookies = CookieSession() if use_cookies else None
+        for req in requests:
+            try:
+                resp = send(req, run_env, allow_private, cookies=cookies)
+                _extra = list(cookies.cookies.values()) if cookies else []
+                results = [{**r, "detail": mask_secrets(r["detail"], run_env, _extra)}
+                           for r in run_assertions(req.assertions, resp)]
+                extracted, extract_errors = apply_extracts(req, resp, run_env)
+                ok = (all(r["ok"] for r in results) if results else resp.ok) and not extract_errors
+                item = {"name": req.name, "group": req.group, "method": req.method,
+                        "url": mask_secrets(resp.url, run_env), "status": resp.status,
+                        "elapsed_ms": round(resp.elapsed_ms, 1), "size": resp.size,
+                        "ok": ok, "assertions": results, "warnings": resp.warnings,
+                        "extracted": extracted, "extract_errors": extract_errors,
+                        "iteration": iteration,
+                        "cookies": sorted(cookies.cookies) if cookies else []}
+                if store:
+                    store.add_history(req, resp, run_env)
+            except Exception as e:
+                ok = False
+                item = {"name": req.name, "group": req.group, "method": req.method,
+                        "url": mask_secrets(req.url, run_env), "status": 0, "elapsed_ms": 0,
+                        "size": 0, "ok": False, "assertions": [], "iteration": iteration,
+                        "error": mask_secrets(str(e), run_env)}
+            items.append(item)
+            passed += 1 if ok else 0
+            failed += 0 if ok else 1
+            if bail and not ok:
+                stop = True
+                break
+    return {"total": len(items), "passed": passed, "failed": failed, "items": items,
+            "iterations": len(rows)}
+
+
+def junit_xml(report):
+    """JUnit XML 报告（CI 展示用，学 Newman junit reporter 的通用格式）。"""
+    cases = []
+    for it in report["items"]:
+        name = f"{it['name']} (#{it.get('iteration', 1)})" if report.get("iterations", 1) > 1 else it["name"]
+        case = (f'  <testcase classname={_xml_quote(it["group"])} name={_xml_quote(name)} '
+                f'time="{it["elapsed_ms"] / 1000:.3f}">')
+        if not it["ok"]:
+            msgs = [it.get("error", "")] + [a["detail"] for a in it.get("assertions", []) if not a["ok"]] \
+                   + list(it.get("extract_errors", []))
+            msg = "; ".join(m for m in msgs if m) or f"status={it['status']}"
+            case += f'\n    <failure message={_xml_quote(msg)}>{_xml_escape(msg)}</failure>\n  '
+        cases.append(case + "</testcase>")
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<testsuites tests="{report["total"]}" failures="{report["failed"]}">\n'
+            f'<testsuite name="puppy-api" tests="{report["total"]}" failures="{report["failed"]}">\n'
+            + "\n".join(cases) + "\n</testsuite>\n</testsuites>\n")
 
 
 def format_report(report):
-    lines = [f"集合运行报告：共 {report['total']} 个，通过 {report['passed']}，失败 {report['failed']}"]
+    lines = [f"集合运行报告：共 {report['total']} 个，通过 {report['passed']}，失败 {report['failed']}"
+             + (f"（数据驱动 {report['iterations']} 轮）" if report.get("iterations", 1) > 1 else "")]
     for it in report["items"]:
         mark = "✓" if it["ok"] else "✗"
-        lines.append(f"{mark} [{it['group']}] {it['name']} {it['method']} {it['url']} "
+        prefix = f"#{it['iteration']} " if report.get("iterations", 1) > 1 else ""
+        lines.append(f"{mark} {prefix}[{it['group']}] {it['name']} {it['method']} {it['url']} "
                      f"→ {it['status']} · {it['elapsed_ms']}ms · {it['size']}B")
         if it.get("error"):
             lines.append(f"    错误: {it['error']}")
@@ -910,6 +1392,8 @@ def format_report(report):
             lines.append(f"    {'✓' if a['ok'] else '✗'} {a['detail']}")
         if it.get("extracted"):
             lines.append(f"    提取变量（供后续请求）: {', '.join(it['extracted'])}")
+        if it.get("cookies"):
+            lines.append(f"    Cookie 会话（仅列名）: {', '.join(it['cookies'])}")
         for e in it.get("extract_errors", []):
             lines.append(f"    ✗ {e}")
         for w in it.get("warnings", []):
