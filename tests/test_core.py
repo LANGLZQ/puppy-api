@@ -7,13 +7,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from apicore.core import (ApiError, ApiRequest, BlockedAddress, Environment, Store,
-                          apply_extracts, assertions_to_lines, build_final,
-                          extracts_to_lines, format_report, host_is_private,
-                          mask_secrets, parse_assertion_lines, parse_curl,
-                          parse_extract_lines, parse_kv_lines, parse_openapi,
+from apicore.core import (ApiError, ApiRequest, BlockedAddress, CookieSession,
+                          Environment, Store, apply_extracts, assertions_to_lines,
+                          build_final, extracts_to_lines, format_report,
+                          host_is_private, junit_xml, load_data_rows, mask_secrets,
+                          parse_assertion_lines, parse_curl, parse_extract_lines,
+                          parse_har, parse_kv_lines, parse_openapi, parse_postman,
                           run_assertions, run_collection, safe_join, send,
-                          substitute, to_curl)
+                          substitute, to_code, to_curl)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -34,11 +35,15 @@ class Handler(BaseHTTPRequestHandler):
         payload = {"method": self.command, "path": self.path, "echo": body,
                    "ctype": self.headers.get("Content-Type", ""),
                    "auth": self.headers.get("Authorization", ""),
+                   "cookie": self.headers.get("Cookie", ""),
                    "data": {"id": 1, "name": "小狗", "tags": ["a", "b"]}}
         data = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(201 if self.command == "POST" else 200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("X-Test", "yes")
+        if self.path.startswith("/login"):
+            self.send_header("Set-Cookie", "sid=session-abc; Path=/; HttpOnly")
+            self.send_header("Set-Cookie", "theme=dark; Path=/")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if self.command != "HEAD":
@@ -335,6 +340,155 @@ class TestV110(ServerCase):
             self.assertEqual(len(store.get_requests("商品")), 2)
         with self.assertRaises(ApiError):
             parse_openapi({"nope": 1})
+
+
+class TestV120(ServerCase):
+    def test_cookie_session_chain_and_no_leak(self):
+        reqs = [ApiRequest("登录", "POST", "{{base}}/login", body_type="json", body="{}"),
+                ApiRequest("查", "GET", "{{base}}/api/items",
+                           assertions=parse_assertion_lines("json:cookie=sid=session-abc; theme=dark"))]
+        report = run_collection(reqs, Environment("本地", {"base": self.base}), allow_private=True)
+        self.assertEqual(report["failed"], 0, format_report(report))
+        self.assertEqual(report["items"][1]["cookies"], ["sid", "theme"])
+        self.assertNotIn("session-abc", format_report(report))  # 报告只列名/打码
+        off = run_collection(reqs, Environment("本地", {"base": self.base}),
+                             allow_private=True, use_cookies=False)
+        self.assertEqual(off["failed"], 1)
+        jar = CookieSession(); jar.absorb(["a=1; Path=/", "b=2"])
+        jar.absorb(["a=; Max-Age=0"])
+        self.assertEqual(jar.header(), "b=2")
+
+    def test_graphql_body(self):
+        req = ApiRequest("g", "POST", "{{base}}/graphql", body_type="graphql",
+                         body='query($id: Int!) { item(id: $id) { name } }\n---variables---\n{"id": 7}')
+        url, headers, body = build_final(req, self.env)
+        payload = json.loads(body)
+        self.assertEqual(payload["variables"], {"id": 7})
+        self.assertIn("query($id", payload["query"])
+        resp = send(req, self.env, allow_private=True)
+        self.assertEqual(resp.json()["echo"]["variables"]["id"], 7)
+        with self.assertRaises(ApiError):
+            build_final(ApiRequest("g", "POST", "https://e.com", body_type="graphql", body="  "))
+        with self.assertRaises(ApiError):
+            build_final(ApiRequest("g", "POST", "https://e.com", body_type="graphql",
+                                   body="query { x }\n---variables---\n[1]"))
+
+    def test_dynamic_variables(self):
+        out = substitute("{{$timestamp}}/{{$uuid}}/{{$randomInt}}", Environment())
+        ts, uid, rnd = out.split("/")
+        self.assertTrue(ts.isdigit() and len(uid) == 36 and 0 <= int(rnd) <= 1000)
+        self.assertIn("T", substitute("{{$isoTimestamp}}", Environment()))
+        with self.assertRaises(ApiError):
+            substitute("{{$nope}}", Environment())
+
+    def test_new_assertions(self):
+        resp = send(ApiRequest("查", "GET", "{{base}}/api/items"), self.env, allow_private=True)
+        lines = ("status-in=200,201\njson-type:data.id=integer\njson-type:data.name=string\n"
+                 "json-type:data.tags=array\nnot-contains=不存在")
+        results = run_assertions(parse_assertion_lines(lines), resp)
+        self.assertTrue(all(r["ok"] for r in results), results)
+        bad = run_assertions(parse_assertion_lines("json-type:data.id=string\nnot-contains=小狗"), resp)
+        self.assertTrue(all(not r["ok"] for r in bad))
+        self.assertEqual(assertions_to_lines(parse_assertion_lines(lines)), lines)
+        with self.assertRaises(ApiError):
+            parse_assertion_lines("json-type:data.id=banana")
+
+    def test_postman_import(self):
+        payload = {"info": {"name": "我的集合",
+                            "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+                   "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "real-secret-token"}]},
+                   "item": [{"name": "用户", "item": [
+                       {"name": "查用户", "request": {
+                           "method": "GET",
+                           "header": [{"key": "X-A", "value": "1"},
+                                      {"key": "X-Off", "value": "x", "disabled": True}],
+                           "url": {"raw": "https://api.example.com/users/:id?page=1",
+                                   "query": [{"key": "page", "value": "1"}]}}},
+                       {"name": "建用户", "request": {
+                           "method": "POST", "url": "https://api.example.com/users",
+                           "body": {"mode": "raw", "raw": "{\"name\": \"小狗\"}",
+                                    "options": {"raw": {"language": "json"}}}}},
+                       {"name": "GQL", "request": {
+                           "method": "POST", "url": "https://api.example.com/graphql",
+                           "body": {"mode": "graphql", "graphql": {
+                               "query": "query { me { id } }", "variables": "{\"a\": 1}"}}}}]}]}
+        reqs = parse_postman(payload)
+        self.assertEqual(len(reqs), 3)
+        get = reqs[0]
+        self.assertEqual(get.group, "用户")
+        self.assertEqual(get.url, "https://api.example.com/users/{{id}}")
+        self.assertEqual(get.query, {"page": "1"})
+        self.assertNotIn("X-Off", get.headers)
+        self.assertEqual(get.headers["Authorization"], "Bearer {{token}}")  # 真实凭据不落盘
+        self.assertNotIn("real-secret-token", json.dumps([r.to_dict() for r in reqs]))
+        self.assertEqual(reqs[1].body_type, "json")
+        self.assertEqual(reqs[2].body_type, "graphql")
+        with tempfile.TemporaryDirectory() as td:
+            store = Store(Path(td) / "home")
+            f = Path(td) / "c.postman_collection.json"
+            f.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(store.import_any(f), (3, "Postman"))
+        with self.assertRaises(ApiError):
+            parse_postman({"nope": []})
+
+    def test_har_import(self):
+        payload = {"log": {"entries": [{
+            "request": {"method": "POST", "url": "https://api.example.com/items?page=2",
+                        "headers": [{"name": "Authorization", "value": "Bearer har-secret"},
+                                    {"name": "Content-Type", "value": "application/json"},
+                                    {"name": ":authority", "value": "api.example.com"}],
+                        "queryString": [{"name": "page", "value": "2"}],
+                        "postData": {"mimeType": "application/json", "text": "{\"a\":1}"}},
+            "response": {"status": 201}}]}}
+        reqs = parse_har(payload)
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0].headers["Authorization"], "Bearer {{token}}")
+        self.assertNotIn(":authority", reqs[0].headers)
+        self.assertEqual(reqs[0].query, {"page": "2"})
+        self.assertEqual(reqs[0].assertions, [{"type": "status", "expected": 201}])
+        self.assertNotIn("har-secret", json.dumps(reqs[0].to_dict()))
+
+    def test_data_driven_bail_and_reports(self):
+        req = ApiRequest("分页", "GET", "{{base}}/api/items?page={{page}}",
+                         assertions=parse_assertion_lines("status=200"))
+        env = Environment("本地", {"base": self.base})
+        with tempfile.TemporaryDirectory() as td:
+            csv_file = Path(td) / "data.csv"
+            csv_file.write_text("page\n1\n2\n3\n", encoding="utf-8")
+            rows = load_data_rows(csv_file)
+            self.assertEqual(rows, [{"page": "1"}, {"page": "2"}, {"page": "3"}])
+            json_file = Path(td) / "data.json"
+            json_file.write_text('[{"page": 1}]', encoding="utf-8")
+            self.assertEqual(load_data_rows(json_file), [{"page": "1"}])
+        report = run_collection([req], env, allow_private=True, data_rows=rows)
+        self.assertEqual((report["total"], report["passed"], report["iterations"]), (3, 3, 3))
+        self.assertIn("page=2", report["items"][1]["url"])
+        self.assertNotIn("page", env.variables)  # 数据行不污染原环境
+        xml = junit_xml(report)
+        self.assertIn('tests="3"', xml); self.assertIn("分页 (#2)", xml)
+        bad = ApiRequest("坏", "GET", "{{base}}/api/items",
+                         assertions=parse_assertion_lines("status=500"))
+        bailed = run_collection([bad, req], env, allow_private=True,
+                                data_rows=[{"page": "1"}], bail=True)
+        self.assertEqual(bailed["total"], 1)
+        self.assertIn("<failure", junit_xml(bailed))
+
+    def test_code_generation_masked(self):
+        req = ApiRequest("建", "POST", "{{base}}/api/items", body_type="json", body='{"a":1}',
+                         headers={"Authorization": "Bearer {{token}}"})
+        py = to_code(req, self.env, "python")
+        compile(py, "<gen>", "exec")
+        self.assertIn("urllib.request", py); self.assertNotIn("super-secret-123", py)
+        js = to_code(req, self.env, "fetch")
+        self.assertIn("await fetch", js); self.assertNotIn("super-secret-123", js)
+        up = ApiRequest("上传", "POST", "{{base}}/up", body_type="multipart",
+                        body="note=hi\nfile=@/tmp/不存在也行.txt")
+        compile(to_code(up, self.env, "python"), "<gen>", "exec")  # 生成代码不需文件存在
+        self.assertIn("FormData", to_code(up, self.env, "fetch"))
+        self.assertIn("-F", to_curl(up, self.env))
+        with self.assertRaises(ApiError):
+            to_code(req, self.env, "ruby")
+
 
 if __name__ == "__main__":
     unittest.main()
