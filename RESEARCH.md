@@ -65,3 +65,30 @@
 - Insomnia（Kong/insomnia，Apache-2.0，13.x 2026）：Local Vault/Git/Cloud 三存储、Inso CLI、Mock。学到：本地保险库思路不变。没做：gRPC/Mock/插件。
 - Hoppscotch（MIT，2026.x）：浏览器优先、REST/GraphQL/实时、集合 Runner。学到：Runner+提取链组合。没做：WebSocket/GraphQL/团队。
 - HTTPie（BSD 系）：人性化 CLI、文件上传 multipart、会话。学到→落地：multipart 文件上传（k=@文件）与 cURL -F/-G 互转。没做：会话/Cookie、彩色高亮。
+
+## 2026-12-23 晚轮复搜（逐家列名，网络热门 + GitHub）
+- Postman / Newman（闭源 + 开源 CLI）：Collection v2.1 JSON 是事实交换格式（info/item 嵌套文件夹、
+  auth 继承、body mode raw/urlencoded/formdata/graphql、:path 变量）；Newman 数据驱动 CSV/JSON
+  （-d 每行一轮）、--bail、JUnit/JSON reporter、动态变量 {{$timestamp}}/{{$uuid}}。
+  学到→落地：Postman v2 导入、数据驱动、bail、JUnit/JSON 报告、动态变量。没做：JS pm.* 脚本执行。
+- Bruno（MIT，GitHub 约 47k star）：.bru 纯文本进 Git、离线无账号、代码生成在付费层。
+  学到：本地优先不变，导入时凭据不落盘（改 {{变量}}）比直接存更安全。没做：.bru 格式。
+- Hoppscotch（MIT，约 80k star）：浏览器/PWA、GraphQL/WebSocket/SSE、集合 Runner。
+  学到→落地：GraphQL 请求体（query+variables）。没做：WebSocket/SSE/MQTT/团队。
+- Insomnia（Apache-2.0）：GraphQL 可视化、gRPC、插件、Private Environments。
+  学到：GraphQL 与敏感变量本地化。没做：gRPC/插件/Mock。
+- Yaak（MIT 源码、商用付费）：本地优先、请求链、环境。学到：链式+本地不变。没做：其 UI/格式。
+- Scalar（MIT）：OpenAPI 原生、导入 Postman v2/cURL、40+ 语言代码生成、动态变量。
+  学到→落地：代码生成（先 Python urllib + JS fetch 两门最常用）。没做：40+ 语言。
+- HTTPie（BSD-3）：会话/Cookie 持久化、人性化 CLI。学到→落地：集合运行 Cookie 会话
+  （吸收 Set-Cookie 自动带上，报告只列名）。没做：彩色高亮/会话落盘。
+- Apifox / Apipost / Eolink（闭源，国内）：设计/Mock/文档一体、Cookie/Session 共享、
+  130 种代码生成、导入 Postman/HAR 等 20+ 格式、可视化断言。
+  学到→落地：HAR 导入、断言扩展（status-in/json-type/not-contains）。没做：Mock/设计/文档站/云协作。
+- Thunder Client / VS Code REST Client：IDE 内 .http 文件。学到：轻量文本定义思路已有（断言/提取行）。没做：IDE 插件。
+- Paw / RapidAPI（macOS 付费）：动态值与几十种代码生成。学到：动态变量+代码生成同上。没做：mac 专属功能。
+- API Dash（Apache-2.0）：HTTP/GraphQL + 多语言代码生成。学到同上。没做：AI 功能。
+- Katalon / JMeter：数据驱动与压测。学到：数据驱动行概念；压测不是本工具定位，没做。
+- curl + jq：通用底线。学到：生成代码/cURL 必须可直接粘贴运行且默认打码。
+本轮全部自写（纯标准库），未复制任何第三方代码；Postman/HAR 只按公开格式解析，导入的
+Authorization/Cookie/API-Key 真实值一律改 {{变量}} 占位不落盘。

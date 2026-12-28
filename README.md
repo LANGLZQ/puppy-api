@@ -1,10 +1,10 @@
-# 小狗接口测试 puppy-api v1.1.0
+# 小狗接口测试 puppy-api v1.2.0
 
 HTTP 接口调试与断言工具：请求构建、环境变量、集合、历史、批量断言报告、cURL 互转。
 纯标准库（urllib + tkinter），无广告、无会员、无账号，数据全在本机。
 
 ## 功能
-- 请求：GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS，Headers、Query、Body（JSON/表单/原始/multipart 文件上传/无）、超时
+- 请求：GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS，Headers、Query、Body（JSON/表单/原始/multipart 文件上传/GraphQL/无）、超时
 - 变量提取链：`access_token=json:data.token` / `sid=header:X-Session`，集合批量运行时提取供后续请求 `{{变量}}` 使用（登录→带 token 查）；token 类变量名自动标记敏感，报告只列变量名不列值
 - 响应：状态码、耗时、大小、响应头、JSON 自动格式化
 - 环境：多环境切换，`{{变量}}` 替换 URL/Headers/Query/Body；敏感变量打码显示，
@@ -15,6 +15,13 @@ HTTP 接口调试与断言工具：请求构建、环境变量、集合、历史
   批量跑集合出报告，失败退出码非 0，可进 CI
 - cURL：生成（多行转义，multipart 生成 -F）与基础解析导入（-X/-H/-d/--json/-u/-F 文件上传/-G 查询拼接等）
 - OpenAPI 导入：OpenAPI 3 / Swagger 2 JSON → 集合（路径参数转 {{变量}}、query/header 参数、请求体 example、成功响应码转断言、tags 分组）
+- Postman / HAR 导入：Postman Collection v2.0/v2.1（嵌套文件夹→分组、auth 继承、body 各 mode、:id 转 {{id}}）
+  与浏览器 DevTools HAR（响应码转断言）；`collection import` 自动识别四种格式，导入的真实凭据一律改 {{变量}} 不落盘
+- Cookie 会话：集合运行时吸收 Set-Cookie 并自动带到后续请求（报告只列名，`--no-cookies` 可关）
+- 数据驱动：`run --data data.csv|data.json` 每行变量跑一轮（Newman 式），`--bail` 首败即停，
+  `--junit`/`--report-json` 出 CI 报告
+- 动态变量：`{{$timestamp}}` `{{$isoTimestamp}}` `{{$uuid}}` `{{$randomInt}}` 每次生成新值
+- 代码生成：`send --code python|fetch` 生成可直接运行的代码（默认打码，multipart 含文件读取/FormData）
 - 安全：默认拒绝内网/本机地址（域名解析到内网也拒绝），本地开发显式允许；
   重定向到内网拦截不跟随并提示；仅 http/https
 
@@ -35,6 +42,10 @@ python puppy_api.py run --env 本地 --allow-private   # 批量跑集合+断言�
 python puppy_api.py send POST "{{base}}/login" --env 本地 --body-type json --body '{}' --extract access_token=json:data.token
 python puppy_api.py send POST "{{base}}/upload" --body-type multipart --body $'note=演示\nfile=@./说明.txt' --allow-private
 python puppy_api.py collection import-openapi ./openapi.json
+python puppy_api.py collection import ./x.postman_collection.json   # 自动识别 Postman/HAR/OpenAPI/puppy-api
+python puppy_api.py run --env 本地 --data ./data.csv --junit ./junit.xml --report-json ./report.json
+python puppy_api.py send POST "{{base}}/graphql" --body-type graphql --body $'query($id: Int!) { item(id: $id) { name } }\n---variables---\n{"id": 1}'
+python puppy_api.py send GET "{{base}}/items?ts={{$timestamp}}" --code python   # 或 --code fetch
 python puppy_api.py curl "curl -X POST https://api.example.com -H 'Content-Type: application/json' -d '{\"a\":1}'"
 python puppy_api.py history
 ```
@@ -43,9 +54,12 @@ python puppy_api.py history
 断言写法（GUI/CLI 共用，每行一条）：
 ```
 status=200
+status-in=200,201
 json:data.id=1
 json:data.name
+json-type:data.id=integer
 contains=小狗
+not-contains=error
 elapsed<=2000
 header:Content-Type~json
 ```
@@ -57,8 +71,9 @@ header:Content-Type~json
 - cURL 生成默认打码；`--show-secrets` 会输出真实值，粘贴前想清楚。
 
 ## 诚实短板
-无 WebSocket/gRPC/GraphQL/SSE、无 OAuth 授权流程（可手动填 Bearer 头）、无 JS 前后置脚本（提取链为声明式替代）、
-无 Cookie 会话、无 Mock/文档生成、无 Postman 格式导入（OpenAPI JSON 已支持，YAML 需先转 JSON；$ref 深层引用不展开）、
+无 WebSocket/gRPC/SSE（GraphQL 已支持 query+variables，无订阅/内省编辑器）、无 OAuth 授权流程（可手动填 Bearer 头）、
+无 JS 前后置脚本（提取链为声明式替代；Postman 导入不执行 pm.* 脚本）、无 Mock/文档生成、
+OpenAPI/Postman/HAR 仅 JSON（YAML 需先转 JSON；$ref 深层引用不展开）、Cookie 会话不做域名/路径作用域且不落盘、
 multipart 单文件 ≤20MB 且路径须本机存在；cURL 解析为基础版（不支持复杂 shell）；响应无语法高亮与图片预览。
 
 ## 打包

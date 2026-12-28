@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## v1.2.0（2026-12-23）
+- Postman Collection v2.0/v2.1 与 HAR 导入（collection import 自动识别 puppy-api/Postman/OpenAPI/HAR，
+  GUI 导入同）；嵌套文件夹→分组、auth 继承、:id→{{id}}、导入真实凭据改 {{变量}} 不落盘，JS 脚本不执行。
+- Cookie 会话：集合运行吸收 Set-Cookie 自动带后续请求（多条不丢失、Max-Age 删除、报告只列名、--no-cookies）。
+- 数据驱动 run --data CSV/JSON（每行一轮、轮间重置 Cookie/提取、不污染原环境）+ --bail +
+  --junit JUnit XML / --report-json CI 报告。
+- GraphQL Body（query + ---variables--- JSON）、动态变量 {{$timestamp}}/{{$isoTimestamp}}/{{$uuid}}/{{$randomInt}}。
+- 代码生成 send --code python|fetch 与 GUI「生成代码」（默认打码；multipart 生成文件读取/FormData，
+  生成 cURL/代码不再要求上传文件先存在）。
+- 断言扩展 status-in / json-type / not-contains；断言详情与 Cookie 值在报告中打码。
+
 ## v1.1.0（2026-12-23）
 - 变量提取链：extracts（token=json:data.token / sid=header:X-Session），集合批量运行自动提取供后续请求使用；敏感名自动打码标记，报告只列名。
 - multipart 文件上传：body_type=multipart（每行 k=v / k=@文件，20MB 上限、MIME 猜测）；cURL 生成 -F、解析 -F/--form 与 -G 查询拼接。
